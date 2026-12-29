@@ -4,6 +4,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import Any, List, Optional
@@ -21,6 +22,7 @@ from prefect.futures import (
     PrefectFlowRunFuture,
     PrefectFuture,
     PrefectFutureList,
+    PrefectTaskRunFuture,
     PrefectWrappedFuture,
     as_completed,
     resolve_futures_to_results,
@@ -351,6 +353,168 @@ class TestUtilityFunctions:
 
         assert not_done == {future}
         assert future._prefect_done_callbacks == []
+
+    @pytest.mark.timeout(method="thread")
+    def test_wait_with_zero_timeout_returns_completed_futures(self):
+        completed_raw: Future[Any] = Future()
+        completed_raw.set_result(Completed(data=42))
+        completed = PrefectConcurrentFuture(uuid.uuid4(), completed_raw)
+
+        done, not_done = wait([completed], timeout=0)
+        assert done == {completed}
+        assert not_done == set()
+
+        uncached_raw: Future[Any] = Future()
+        uncached_raw.set_result(Completed(data=99))
+        uncached = PrefectConcurrentFuture(uuid.uuid4(), uncached_raw)
+        pending = PrefectConcurrentFuture(uuid.uuid4(), Future())
+
+        done, not_done = wait([uncached, pending], timeout=0)
+        assert done == {uncached}
+        assert not_done == {pending}
+        assert pending._prefect_done_callbacks == []
+
+    @pytest.mark.timeout(method="thread")
+    def test_wait_with_zero_timeout_from_worker_thread(self):
+        results: list[tuple[set[PrefectFuture[Any]], set[PrefectFuture[Any]]]] = []
+        expected: list[tuple[PrefectFuture[Any], PrefectFuture[Any]]] = []
+        errors: list[BaseException] = []
+
+        def run_iterations() -> None:
+            try:
+                for _ in range(20):
+                    completed_raw: Future[Any] = Future()
+                    completed_raw.set_result(Completed(data=1))
+                    completed = PrefectConcurrentFuture(uuid.uuid4(), completed_raw)
+                    pending = PrefectConcurrentFuture(uuid.uuid4(), Future())
+                    expected.append((completed, pending))
+                    results.append(tuple(wait([completed, pending], timeout=0)))
+            except BaseException as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=run_iterations, daemon=True)
+        worker.start()
+        worker.join(timeout=10.0)
+        assert not worker.is_alive(), "Worker thread did not finish"
+        assert not errors
+        assert len(results) == 20
+        for (done, not_done), (completed, pending) in zip(results, expected):
+            assert done == {completed}
+            assert not_done == {pending}
+            assert pending._prefect_done_callbacks == []
+
+    def test_wait_drains_finished_futures_when_deadline_elapsed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        import prefect.futures as futures_module
+
+        clock = [100.0]
+
+        def fake_monotonic() -> float:
+            return clock[0]
+
+        monkeypatch.setattr(futures_module.time, "monotonic", fake_monotonic)
+
+        class CompletingDuringRegisterFuture(PrefectTaskRunFuture[Any]):
+            def wait(self, timeout: float | None = None) -> None:
+                pass
+
+            def result(
+                self,
+                timeout: float | None = None,
+                raise_on_failure: bool = True,
+            ) -> Any:
+                return None
+
+            def add_done_callback(
+                self, fn: Callable[[PrefectFuture[Any]], None]
+            ) -> None:
+                fn(self)
+                clock[0] = 101.0
+
+        future = CompletingDuringRegisterFuture(uuid.uuid4())
+        done, not_done = wait([future], timeout=0.1)
+        assert done == {future}
+        assert not_done == set()
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="sync cancellation is not supported on Windows"
+    )
+    @pytest.mark.timeout(method="thread")
+    def test_wait_drains_finished_futures_on_timeout_context_expiration(self):
+        class SlowAfterCompleteFuture(PrefectTaskRunFuture[Any]):
+            def wait(self, timeout: float | None = None) -> None:
+                pass
+
+            def result(
+                self,
+                timeout: float | None = None,
+                raise_on_failure: bool = True,
+            ) -> Any:
+                return None
+
+            def add_done_callback(
+                self, fn: Callable[[PrefectFuture[Any]], None]
+            ) -> None:
+                fn(self)
+                time.sleep(1.0)
+
+        future = SlowAfterCompleteFuture(uuid.uuid4())
+        done, not_done = wait([future], timeout=0.05)
+        assert done == {future}
+        assert not_done == set()
+
+    def test_wait_does_not_swallow_unrelated_timeout_error(self):
+        class TimeoutCallbackFuture(PrefectTaskRunFuture[Any]):
+            def wait(self, timeout: float | None = None) -> None:
+                pass
+
+            def result(
+                self,
+                timeout: float | None = None,
+                raise_on_failure: bool = True,
+            ) -> Any:
+                return None
+
+            def add_done_callback(
+                self, fn: Callable[[PrefectFuture[Any]], None]
+            ) -> None:
+                raise TimeoutError("backend read timed out")
+
+        future = TimeoutCallbackFuture(uuid.uuid4())
+        with pytest.raises(TimeoutError, match="backend read timed out"):
+            wait([future], timeout=5)
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="sync cancellation is not supported on Windows"
+    )
+    @pytest.mark.timeout(method="thread")
+    def test_wait_with_zero_timeout_preserves_enclosing_timeout(self):
+        class EnclosingTimeout(TimeoutError):
+            pass
+
+        class SlowCallbackFuture(PrefectTaskRunFuture[Any]):
+            def wait(self, timeout: float | None = None) -> None:
+                pass
+
+            def result(
+                self,
+                timeout: float | None = None,
+                raise_on_failure: bool = True,
+            ) -> Any:
+                return None
+
+            def add_done_callback(
+                self, fn: Callable[[PrefectFuture[Any]], None]
+            ) -> None:
+                time.sleep(1.0)
+
+        future = SlowCallbackFuture(uuid.uuid4())
+        with (
+            pytest.raises(EnclosingTimeout),
+            timeout_context(0.1, timeout_exc_type=EnclosingTimeout),
+        ):
+            wait([future], timeout=0)
 
     @pytest.mark.timeout(method="thread")
     def test_as_completed_with_timeout_removes_callbacks_from_unfinished_futures(
